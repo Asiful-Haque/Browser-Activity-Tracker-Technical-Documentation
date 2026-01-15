@@ -349,3 +349,134 @@ Using koffi
 Output
 
 Now you can use it using any api service with any customization you need ...……………………………………
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Connecting with electron.js desktop app
+The Process Flow
+Trigger (UI): In your screenshotApp.js (Renderer Process), the user clicks "Start Task."
+Communication (IPC): screenshotApp.js sends a message via preload.js using ipcRenderer.send('start-tracking') to the main.js.
+Activation (Main Process): main.js receives the signal and spawns the UrlGetter.exe process. It begins the "Stopwatch" logic in memory.
+Collection: While the task is active, the app maintains the sessionCache in RAM.
+Deactivation: User clicks "Submit/Stop Task." main.js kills the UrlGetter.exe process and stops the stopwatch.
+Final Sync (API/DB): Once the task is stopped, the app sends the final sessionCache data to your database via an API call or direct MySQL query.
+
+Step 1: Preload Script (preload.js)
+You need to expose the "Start" and "Stop" functions so your UI can talk to the background process.
+JavaScript
+const { contextBridge, ipcRenderer } = require('electron');
+contextBridge.exposeInMainWorld('electronAPI', {
+    startTracking: () => ipcRenderer.send('start-tracking'),
+    stopTracking: () => ipcRenderer.send('stop-tracking')
+});
+
+Step 2: Main Process Logic (main.js)
+This is where the actual "Engine" lives. It waits for the signals from the UI.
+JavaScript
+const { ipcMain, spawn } = require('electron');
+const path = require('path');
+
+let urlEngine = null;
+let sessionCache = {};
+let currentSession = { domain: null, startTime: null };
+
+// Path to your compiled EXE
+const exePath = path.join(__dirname, 'resources', 'bin', 'UrlGetter.exe');
+
+ipcMain.on('start-tracking', () => {
+    console.log("Task Started: Engine On");
+    
+    // Clear cache for a new fresh task
+    sessionCache = {};
+    
+    // Start the C# Engine
+    urlEngine = setInterval(() => {
+        const child = spawn(exePath);
+        
+        child.stdout.on('data', (data) => {
+            const url = data.toString().trim();
+            handleUrlDetection(url);
+        });
+    }, 2000); // Check every 2 seconds
+});
+
+ipcMain.on('stop-tracking', () => {
+    console.log("Task Stopped: Syncing Data");
+    
+    // Stop the interval
+    clearInterval(urlEngine);
+    urlEngine = null;
+
+    // Finalize the very last domain the user was on
+    finalizeLastSession();
+
+    // Trigger Database Sync (via API or Direct Query)
+    syncDataToDatabase();
+});
+
+function handleUrlDetection(newUrl) {
+    if (!newUrl || newUrl === "No URL found") return;
+    const now = new Date();
+
+    try {
+        const domain = new URL(newUrl.startsWith('http') ? newUrl : `https://${newUrl}`).hostname;
+
+        if (currentSession.domain && currentSession.domain !== domain) {
+            const seconds = Math.floor((now - currentSession.startTime) / 1000);
+            sessionCache[currentSession.domain] = (sessionCache[currentSession.domain] || 0) + seconds;
+        }
+
+        if (currentSession.domain !== domain) {
+            currentSession = { domain, startTime: now };
+        }
+    } catch (e) {}
+}
+
+function syncDataToDatabase() {
+    // Here you perform your MySQL UPSERT or call your Next.js API
+    console.log("Final Task Data:", sessionCache);
+    // ... insert MySQL logic here ...
+}
+
+
+Step 3: The Trigger (screenshotApp.js)
+In your renderer (where your buttons are), you simply call the exposed API.
+JavaScript
+// When user clicks the Start Button
+document.getElementById('startBtn').addEventListener('click', () => {
+    window.electronAPI.startTracking();
+    // Your existing screenshot/task logic...
+});
+
+// When user clicks the Stop/Submit Button
+document.getElementById('stopBtn').addEventListener('click', () => {
+    window.electronAPI.stopTracking();
+    // Your existing submission logic...
+});
+
+
+Why this is better for your users:
+Privacy: Users feel safer knowing the URL tracker is only running while they are "on a task."
+Accuracy: The data sent to the database is perfectly tied to the specific "Task ID" because the cache starts and ends exactly with the button clicks.
+Performance: UrlGetter.exe is not running in the background while the user is watching Netflix or doing personal browsing.
+
