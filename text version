@@ -1,0 +1,351 @@
+🛡️ Browser Activity Tracker: Technical Documentation
+1. Project Overview
+This project is a high-performance system designed to monitor web activity by extracting URLs directly from the browser's internal processes. By combining C# for hardware/OS access, Node.js for logic, and MySQL for persistence, the tool provides accurate time-tracking data while maintaining a very low CPU footprint.
+
+2. System Architecture
+The application operates in four distinct stages:
+Component
+Responsibility
+Technology
+The Engine
+Grabs the URL from the active browser's address bar.
+C# (.NET UI Automation)
+The Controller
+Manages the stopwatch and detects site changes.
+Node.js (Child Process)
+The Buffer
+Temporarily stores time in RAM to avoid heavy DB load.
+JavaScript Memory Object
+The Storage
+Finalizes and saves the daily totals.
+MySQL Database
+
+
+3. The Core Process: How it Works
+Step 1: Deep URL Extraction (The C# Engine)
+Standard web trackers usually only read the "Window Title" (e.g., Google - Search). Our system uses the Windows UI Automation Framework. It looks into the "Accessibility Tree" of Chrome or Edge, finds the "Address Bar" element, and extracts the actual URL (e.g., google.com/search?q=...).
+Step 2: The Stopwatch Logic (Memory Cache)
+To be efficient, the system doesn't save to the database every second. Instead, it uses a State Machine logic:
+Identify: User is on github.com. Start stopwatch.
+Detect: User switches to stackoverflow.com.
+Calculate: End "Github" stopwatch $\rightarrow$ calculate total seconds $\rightarrow$ add to In-Memory Cache.
+Repeat: Keep adding time in RAM as the user browses.
+Step 3: Batch Saving (The "Browser Close" Trigger)
+This is the "Smart Sync" feature. The Node.js controller checks the Windows process list (tasklist) every 5 seconds.
+If Browser is open: Keep collecting data in RAM.
+If Browser is closed: Immediately "Flush" the RAM cache and save all accumulated time into the MySQL Database in one single batch.
+
+4. Database Optimization
+We use an Upsert (Update + Insert) strategy. This keeps the database clean and fast.
+Instead of creating a new row every time you visit a site, we use the ON DUPLICATE KEY UPDATE command.
+First visit of the day: A row is created for linkedin.com with 30s.
+Second visit: The system finds the existing row and simply adds more time to it (e.g., 30s + 60s = 90s).
+Result: You only ever have one row per website per day, making your reports generate instantly.
+
+5. Security & Efficiency
+Local Processing: No data is sent to the cloud; all activity is stored in your local MySQL instance.
+Zero Lag: Because the database is only touched when the browser closes (or every few hours), there is no impact on computer performance or gaming.
+Favicon Integration: The system automatically maps domains to high-resolution icons using a global CDN for a professional UI look.
+
+6. How to Run the System
+Start MySQL: Ensure your local server is running and the task_monitor database is created.
+Launch Tracker: Run node tracker.js. This will start the background C# engine.
+Browse: Use your browser as normal.
+Finalize: When you close your browser, check your terminal to see the [DB UPDATED] confirmation message.
+
+
+Code part..
+1. Project Structure
+To ensure the system runs correctly, your folder structure should look like this:
+
+
+2. Layer 1: The Sensor (C# Engine)
+This code interacts with Windows to find the URL. We use C# because it has native access to the UI Automation library.
+File: src/bin/UrlGetter.cs
+using System;
+using System.Windows.Automation;
+
+class UrlGetter {
+    static void Main() {
+        // Find the active window
+        AutomationElement element = AutomationElement.RootElement.FocusedElement;
+        if (element == null) return;
+
+        // Search for the Address Bar (Edit control)
+        Condition propCondition = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit);
+        AutomationElement editBox = element.FindFirst(TreeScope.Descendants, propCondition);
+
+        if (editBox != null) {
+            // Extract the text value of the address bar
+            ValuePattern valuePattern = editBox.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+            Console.WriteLine(valuePattern.Value);
+        } else {
+            Console.WriteLine("No URL found");
+        }
+    }
+}
+
+Compilation Command:
+& "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\UIAutomationClient.dll" /r:"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF\UIAutomationTypes.dll" /out:src\bin\UrlGetter.exe src\bin\UrlGetter.cs
+
+It creates 
+File: src/bin/UrlGetter.exe
+3. Layer 2: The Database (MySQL)
+We use an Upsert strategy to keep the data clean. One row per website per day.
+SQL Setup:
+CREATE DATABASE task_monitor;
+USE task_monitor;
+
+CREATE TABLE daily_activity (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    domain VARCHAR(255),
+    duration_seconds INT DEFAULT 0,
+    activity_date DATE,
+    UNIQUE KEY unique_daily_domain (domain, activity_date)
+);
+
+4. Layer 3: The Controller (Node.js)
+This script manages the "Stopwatch" and only saves to MySQL when the browser closes to protect your hardware.
+File: tracker.js
+Without database saving…………………raw code
+const { spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+
+const exePath = path.join(__dirname, 'src', 'bin', 'UrlGetter.exe');
+const LOG_FILE = path.join(__dirname, 'activity-log.json');
+
+let currentSession = {
+    url: null,
+    domain: null,
+    startTime: null
+};
+
+const engine = spawn(exePath);
+
+engine.stdout.on('data', (data) => {
+    const newUrl = data.toString().trim();
+    if (!newUrl || newUrl === "No URL found") return;
+
+    // Only trigger if the URL actually changed
+    if (newUrl !== currentSession.url) {
+        const now = new Date();
+
+        // 1. If we were already tracking a site, calculate the time spent
+        if (currentSession.url && currentSession.startTime) {
+            const timeSpentMs = now - currentSession.startTime;
+            const seconds = Math.floor(timeSpentMs / 1000);
+
+            if (seconds > 0) {
+                saveFinalDuration(currentSession.domain, currentSession.url, seconds);
+                console.log(`[STAYED] ${currentSession.domain} for ${seconds} seconds`);
+            }
+        }
+
+        // 2. Start tracking the NEW URL
+        try {
+            const domain = new URL(newUrl.startsWith('http') ? newUrl : `https://${newUrl}`).hostname;
+            currentSession = {
+                url: newUrl,
+                domain: domain,
+                startTime: now
+            };
+            console.log(`[SWITCH] Moved to: ${domain}`);
+        } catch (e) {
+            // Not a valid URL
+        }
+    }
+});
+
+function saveFinalDuration(domain, url, seconds) {
+    let logs = [];
+    if (fs.existsSync(LOG_FILE)) {
+        try {
+            logs = JSON.parse(fs.readFileSync(LOG_FILE, 'utf8'));
+        } catch (e) { logs = []; }
+    }
+
+    // Find if we already have an entry for this domain today to aggregate time
+    // or just push a new activity record
+    logs.push({
+        domain,
+        url,
+        seconds,
+        timestamp: new Date().toISOString()
+    });
+
+    // Keep only last 1000 records
+    if (logs.length > 1000) logs.shift();
+
+    fs.writeFileSync(LOG_FILE, JSON.stringify(logs, null, 2));
+}
+
+console.log("Monitoring Duration... Switch tabs to see stay-time!");
+
+File: tracker.js
+If you log the data with out sending to database it will look like
+
+
+
+
+
+
+
+With database saving
+const mysql = require('mysql2');
+const { spawn, exec } = require('child_process');
+const path = require('path');
+
+// 1. Connection Pool
+const db = mysql.createPool({
+    host: 'localhost',
+    user: 'root',
+    password: 'YOUR_PASSWORD',
+    database: 'task_monitor'
+});
+
+const exePath = path.join(__dirname, 'src', 'bin', 'UrlGetter.exe');
+let sessionCache = {}; 
+let currentSession = { domain: null, startTime: null };
+
+// 2. Monitoring Loop
+setInterval(() => {
+    const engine = spawn(exePath);
+    engine.stdout.on('data', (data) => {
+        const newUrl = data.toString().trim();
+        const now = new Date();
+
+        if (newUrl && newUrl !== "No URL found") {
+            try {
+                const domain = new URL(newUrl.startsWith('http') ? newUrl : `https://${newUrl}`).hostname;
+                if (currentSession.domain && currentSession.domain !== domain) {
+                    const seconds = Math.floor((now - currentSession.startTime) / 1000);
+                    sessionCache[currentSession.domain] = (sessionCache[currentSession.domain] || 0) + seconds;
+                }
+                if (currentSession.domain !== domain) {
+                    currentSession = { domain: domain, startTime: now };
+                }
+            } catch (e) {}
+        }
+    });
+}, 2000); // Check URL every 2 seconds
+
+// 3. The Sync Trigger (When Browser Closes)
+setInterval(() => {
+    exec('tasklist /FI "IMAGENAME eq chrome.exe" /FI "IMAGENAME eq msedge.exe"', (err, stdout) => {
+        const isBrowserRunning = stdout.includes('chrome.exe') || stdout.includes('msedge.exe');
+        if (!isBrowserRunning && Object.keys(sessionCache).length > 0) {
+            syncToDB();
+        }
+    });
+}, 5000);
+
+function syncToDB() {
+    const today = new Date().toISOString().split('T')[0];
+    for (const [domain, seconds] of Object.entries(sessionCache)) {
+        const query = `INSERT INTO daily_activity (domain, duration_seconds, activity_date) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE duration_seconds = duration_seconds + VALUES(duration_seconds)`;
+        db.execute(query, [domain, seconds, today], (err) => {
+            if (!err) delete sessionCache[domain];
+        });
+    }
+}
+
+
+
+Final Steps for Documentation:
+Install dependencies: npm install mysql2
+Run Tracker: node tracker.js
+Run UI: npm run dev
+
+
+Alternative approach
+Using koffi
+
+// const koffi = require('koffi');
+
+
+// // --- 1. SETUP WINDOWS API ACCESS ---
+// const user32 = koffi.load('user32.dll');
+
+
+// // Define types for clarity
+// const HWND = koffi.pointer('HWND', koffi.opaque());
+
+
+// // GetForegroundWindow: Returns the handle to the active window
+// const GetForegroundWindow = user32.func('HWND __stdcall GetForegroundWindow()');
+
+
+// // GetWindowTextW: Takes the handle, a pointer to a buffer, and max count
+// const GetWindowTextW = user32.func('int __stdcall GetWindowTextW(HWND hwnd, _Out_ char16_t *lpString, int nMaxCount)');
+
+
+// // --- 2. UTILITY FUNCTIONS ---
+
+
+// function getActiveWindowTitle() {
+//     const hwnd = GetForegroundWindow();
+//     if (!hwnd) return "Desktop";
+
+
+//     // Create a buffer for 256 UTF-16 characters (512 bytes)
+//     let buffer = Buffer.alloc(512);
+   
+//     // Call the function
+//     const length = GetWindowTextW(hwnd, buffer, 256);
+   
+//     if (length === 0) return "Unknown";
+
+
+//     // Convert buffer to string (utf16le for 'W' versions of Win32 functions)
+//     return buffer.toString('utf16le').replace(/\0/g, '').trim();
+// }
+
+
+// function cleanTitle(title) {
+//     if (!title) return "Idle";
+//     return title
+//         .replace(/ - Google Chrome$/, "")
+//         .replace(/ - Microsoft Edge$/, "")
+//         .replace(/ — Mozilla Firefox$/, "")
+//         .trim();
+// }
+
+
+// // --- 3. TRACKING LOGIC ---
+
+
+// let lastTitle = "";
+// let startTime = Date.now();
+
+
+// console.log("Monitoring started... (Ctrl+C to stop)");
+
+
+// setInterval(() => {
+//     const rawTitle = getActiveWindowTitle();
+//     const currentTitle = cleanTitle(rawTitle);
+
+
+//     if (currentTitle !== lastTitle) {
+//         const endTime = Date.now();
+//         const secondsSpent = Math.round((endTime - startTime) / 1000);
+
+
+//         if (lastTitle !== "") {
+//             console.log(`[${new Date().toLocaleTimeString()}] Stayed on "${lastTitle}" for ${secondsSpent}s`);
+//         }
+
+
+//         console.log(`[${new Date().toLocaleTimeString()}] Switched to: "${currentTitle}"`);
+       
+//         lastTitle = currentTitle;
+//         startTime = Date.now();
+//     }
+// }, 1000);
+
+
+
+Output
+
+Now you can use it using any api service with any customization you need ...……………………………………
